@@ -56,10 +56,14 @@ export function nativeToolResultText(result: PluginToolRenderProps["result"]): s
 	return result.content.map(block => block.type === "text" ? block.text : `[Image attached to the model: ${block.mimeType}]`).join("\n");
 }
 
+/** Rendered result body for the generic trace: the tool's own prose wins over
+ *  its structured `details`, so tools that return both show the readable
+ *  verification instead of a JSON dump. Only falls back to details when the
+ *  result carries no text content at all. */
 export function toolFallbackPart(part: LhViewPart): ArtifactPartProps["part"] {
 	return {
 		...part, type: part.type, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "",
-		output: part.output ?? part.result?.details ?? nativeToolResultText(part.result),
+		output: nativeToolResultText(part.result) ?? part.output ?? part.result?.details,
 	};
 }
 
