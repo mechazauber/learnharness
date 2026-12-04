@@ -28,7 +28,7 @@ import {
 	mergeManualModels,
 } from "../src/server/custom-provider.ts";
 import { piModels } from "../src/agent/models.ts";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 
 // ─── normalizeBaseUrl ────────────────────────────────────────────────────────
 describe("normalizeBaseUrl", () => {
@@ -86,6 +86,22 @@ describe("sanitizeUserSettings — customProvider", () => {
 			},
 		});
 		assert.deepEqual(out?.customProvider?.models, [{ id: "thinker", reasoning: true }, { id: "plain" }]);
+	});
+	it("keeps the advertised effort vocabulary, trimmed and de-duplicated", () => {
+		const out = sanitizeUserSettings({
+			customProvider: {
+				baseUrl: "https://h/v1",
+				models: [
+					{ id: "vllm", reasoningEfforts: ["none", "minimal", " low ", "minimal", 3, null] },
+					{ id: "empty", reasoningEfforts: [] },
+					{ id: "junk", reasoningEfforts: "none" },
+				],
+			},
+		});
+		const byId = Object.fromEntries(out!.customProvider!.models!.map((m) => [m.id, m.reasoningEfforts]));
+		assert.deepEqual(byId["vllm"], ["none", "minimal", "low"]);
+		assert.equal(byId["empty"], undefined);
+		assert.equal(byId["junk"], undefined);
 	});
 });
 
@@ -280,6 +296,26 @@ describe("buildOpenAiCompatibleProvider / syncCustomProvider", () => {
 		assert.deepEqual(getSupportedThinkingLevels(plain!), ["off"]);
 	});
 
+	it("narrows the thinking levels to the endpoint's declared effort vocabulary", () => {
+		const provider = buildOpenAiCompatibleProvider({
+			baseUrl: "http://h/v1",
+			models: [{ id: "qwen-like", reasoning: true, reasoningEfforts: ["none", "minimal", "low", "high", "xhigh"] }],
+		});
+		const [m] = provider.getModels();
+		assert.deepEqual(getSupportedThinkingLevels(m!), ["off", "minimal", "low", "high", "xhigh"], "medium/max drop out, xhigh joins");
+		assert.equal(clampThinkingLevel(m!, "medium"), "high", "a legacy medium pin re-routes to the nearest supported level");
+		assert.equal(clampThinkingLevel(m!, "max"), "xhigh");
+	});
+
+	it("keeps only the declared levels and carries the explicit off value", () => {
+		const provider = buildOpenAiCompatibleProvider({
+			baseUrl: "http://h/v1",
+			models: [{ id: "sparse", reasoning: true, reasoningEfforts: ["none", "high"] }],
+		});
+		const [m] = provider.getModels();
+		assert.deepEqual(getSupportedThinkingLevels(m!), ["off", "high"]);
+	});
+
 	it("registers the native provider in the shared collection", () => {
 		piModels().setProvider(buildOpenAiCompatibleProvider({ baseUrl: "http://h/v1", models: [{ id: "live" }] }));
 		assert.ok(piModels().getProvider(CUSTOM_PROVIDER.id), "provider registered");
@@ -389,6 +425,47 @@ describe("discoverModels", () => {
 		assert.equal(byId["thinking-flag"], true);
 		assert.equal(byId["cap-reasoner"], true);
 		assert.equal(byId["deepseek-r1-distill"], false, "name guessing would risk sending reasoning_effort to a server that rejects it");
+	});
+
+	it("reads vLLM's max_model_len and capabilities object", async () => {
+		stubFetch(() => ({
+			status: 200,
+			body: {
+				data: [
+					{ id: "vllm-style", max_model_len: 200000, capabilities: { image: true, reasoning: true, tools: true } },
+					{ id: "specific-wins", context_length: 32768, max_model_len: 200000 },
+				],
+			},
+		}));
+		const r = await discoverModels("http://h/v1");
+		assert.ok(r.ok);
+		const byId = Object.fromEntries(r.models.map((m) => [m.id, m]));
+		assert.equal(byId["vllm-style"]!.context, 200000);
+		assert.equal(byId["vllm-style"]!.image, true);
+		assert.equal(byId["vllm-style"]!.reasoning, true);
+		assert.equal(byId["specific-wins"]!.context, 32768, "the specific key beats vLLM's whole-window number");
+	});
+
+	it("carries a declared reasoning_efforts vocabulary as a reasoning declaration", async () => {
+		stubFetch(() => ({
+			status: 200,
+			body: {
+				data: [
+					{ id: "qwen-like", reasoning_efforts: ["none", "minimal", "low", "high", "xhigh"] },
+					{ id: "nested-like", capabilities: { reasoning: true, reasoning_efforts: ["none", "minimal", "low", "high", "xhigh"] } },
+					{ id: "no-efforts" },
+				],
+			},
+		}));
+		const r = await discoverModels("http://h/v1");
+		assert.ok(r.ok);
+		const byId = Object.fromEntries(r.models.map((m) => [m.id, m]));
+		assert.deepEqual(byId["qwen-like"]!.reasoningEfforts, ["none", "minimal", "low", "high", "xhigh"]);
+		assert.equal(byId["qwen-like"]!.reasoning, true);
+		assert.deepEqual(byId["nested-like"]!.reasoningEfforts, ["none", "minimal", "low", "high", "xhigh"], "vLLM-style servers nest the vocabulary in capabilities");
+		assert.equal(byId["nested-like"]!.reasoning, true);
+		assert.equal(byId["no-efforts"]!.reasoningEfforts, undefined);
+		assert.equal(byId["no-efforts"]!.reasoning, undefined);
 	});
 
 	it("guards the scheme before any fetch", async () => {

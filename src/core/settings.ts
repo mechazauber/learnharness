@@ -233,9 +233,9 @@ export const CUSTOM_MODEL_DEFAULT_MAX_TOKENS = 4096;
 /** Custom budgets accept every positive integer, including small output caps. */
 export const CUSTOM_MODEL_PIN_FLOOR = 1;
 
-/** One discovered custom model. `image`/`reasoning`/`context`/`maxTokens` are
- *  detected from the endpoint's /models metadata; anything it omits falls back
- *  to a default. */
+/** One discovered custom model. `image`/`reasoning`/`context`/`maxTokens`/
+ *  `reasoningEfforts` are detected from the endpoint's /models metadata;
+ *  anything it omits falls back to a default. */
 export interface CustomModel {
 	id: string;
 	/** Accepts image input (Vision-capable). Default false (text-only). */
@@ -243,6 +243,12 @@ export interface CustomModel {
 	/** Accepts a reasoning effort (thinking). Default false → the only
 	 *  thinking level is "off", exactly like a non-reasoning built-in. */
 	reasoning?: boolean;
+	/** The reasoning-effort vocabulary the endpoint advertises (vLLM's
+	 *  `reasoning_efforts`, e.g. ["none","minimal","low","high","xhigh"]).
+	 *  Drives the thinking-level map, so the picker offers exactly what the
+	 *  server accepts and never a level it would reject. Absent → pi-ai's
+	 *  default level set. */
+	reasoningEfforts?: string[];
 	/** Context window in tokens, from the endpoint. Absent → the default. */
 	context?: number;
 	/** Max output tokens, from the endpoint. Absent → the default. */
@@ -285,6 +291,18 @@ export function parseModelIds(raw: unknown): string[] {
 	const items = typeof raw === "string" ? raw.split(/[\s,]+/) : Array.isArray(raw) ? raw : [];
 	const ids = items.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
 	return [...new Set(ids)];
+}
+
+/** A declared effort vocabulary longer than this is junk, not a signal. */
+const REASONING_EFFORTS_CAP = 16;
+
+/** The endpoint's advertised effort vocabulary: non-empty trimmed strings,
+ *  de-duplicated, capped. Absent, empty, or all-junk → undefined. */
+export function parseReasoningEfforts(raw: unknown): string[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const efforts = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
+	const unique = [...new Set(efforts)].slice(0, REASONING_EFFORTS_CAP);
+	return unique.length ? unique : undefined;
 }
 
 /** Canonical base-URL form (single source): trims, requires absolute http(s),
@@ -697,6 +715,8 @@ function sanitizeCustomProvider(raw: Record<string, unknown>): CustomProviderSet
 			const model: CustomModel = { id };
 			if (rec.image === true) model.image = true;
 			if (rec.reasoning === true) model.reasoning = true;
+			const efforts = parseReasoningEfforts(rec.reasoningEfforts);
+			if (efforts) model.reasoningEfforts = efforts;
 			const context = positiveInt(rec.context);
 			if (context) model.context = context;
 			const maxTokens = positiveInt(rec.maxTokens);

@@ -5,10 +5,10 @@
  * local servers work via a placeholder key resolved at request time.
  */
 
-import { createProvider, type Api, type Model, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, type Api, type Model, type Provider, type ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { configureProviderSource, piModels } from "../agent/models.ts";
-import { readSettings } from "../store/settings.ts";
+import { readSettings, writeSettings } from "../store/settings.ts";
 import { CustomBodyLimitError, readBoundedJson } from "./custom-provider-body.ts";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { customBindingMatches } from "../core/custom-provider-auth.ts";
@@ -18,6 +18,7 @@ import {
 	CUSTOM_MODEL_DEFAULT_MAX_TOKENS,
 	customProviderUsable,
 	normalizeBaseUrl,
+	parseReasoningEfforts,
 	type CustomModel,
 	type CustomModelOverride,
 } from "../core/settings.ts";
@@ -57,6 +58,24 @@ export function customProviderAvailable(): boolean {
 	return piModels().getProvider(CUSTOM_PROVIDER.id) !== undefined;
 }
 
+/** pi-ai's ladder minus "off" — the levels that map onto a wire effort value
+ *  ("off" rides an explicit "none" declaration instead). */
+const WIRED_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** The endpoint's advertised effort vocabulary → pi-ai's thinking-level map:
+ *  a declared level maps to itself, an undeclared level maps to null (the
+ *  picker omits it and clampThinkingLevel re-routes anything pinned to it).
+ *  A declared "none" becomes the explicit "off" wire value. Absent vocabulary
+ *  → undefined: pi-ai's default level set applies, unchanged. */
+function thinkingLevelMapFor(efforts: readonly string[] | undefined): ThinkingLevelMap | undefined {
+	if (!efforts?.length) return undefined;
+	const declared = new Set(efforts);
+	const map: ThinkingLevelMap = {};
+	for (const level of WIRED_THINKING_LEVELS) map[level] = declared.has(level) ? level : null;
+	if (declared.has("none")) map.off = "none";
+	return map;
+}
+
 /** Map a discovered model to a pi-ai entry: image→input, reasoning→thinking
  *  levels, context/maxTokens→limits. Resolution ladder (owner, 2026-10-27):
  *  the user's pin wins, then the endpoint's own metadata, then the compiled
@@ -76,9 +95,11 @@ function toPiModel(
 		baseUrl,
 		// Pin wins; else detected from the endpoint's metadata (see
 		// detectReasoning). true makes pi-ai offer the standard levels and send
-		// reasoning_effort on the wire; no thinkingLevelMap → the default
-		// off/minimal/low/medium/high set.
+		// reasoning_effort on the wire. An advertised effort vocabulary narrows
+		// the set to exactly what the server accepts (thinkingLevelMapFor);
+		// no vocabulary → the default off/minimal/low/medium/high set.
 		reasoning: pin?.reasoning ?? Boolean(model.reasoning),
+		thinkingLevelMap: thinkingLevelMapFor(model.reasoningEfforts),
 		input: model.image ? ["text", "image"] : ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: pin?.context ?? model.context ?? CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW,
@@ -114,6 +135,40 @@ export function buildOpenAiCompatibleProvider(input: {
  *  not usable → remove. Never throws. */
 export function syncCustomProvider(): void {
 	piModels();
+}
+
+/** Boot-time refresh: re-probe the endpoint and refresh the persisted model
+ *  snapshot (ids + advertised metadata) so a server-side model switch surfaces
+ *  without a manual reconnect. THE PINS ARE NEVER TOUCHED here — a pin whose
+ *  model stopped being served keeps failing honestly at request time, and the
+ *  connect route stays the only path that prunes overrides. A failed probe
+ *  keeps the last snapshot untouched (the connect flow's law). Never throws:
+ *  boot must not fail on a dead endpoint. */
+export async function refreshCustomProviderModels(): Promise<void> {
+	try {
+		const record = readSettings();
+		const cp = record?.customProvider;
+		if (!record || !customProviderUsable(cp)) return;
+		const auth = customAuthState(cp.authMode === "apiKey", cp);
+		if (!auth.readable || !customBindingMatches(cp, auth.binding)) return;
+		if (cp.authMode === "apiKey" && !customKeyAuthorized(cp, auth)) return;
+		const found = await discoverModels(cp.baseUrl, cp.authMode === "apiKey" ? auth.key : undefined);
+		if (!found.ok) {
+			console.error(`[custom-provider] boot model refresh probe failed; keeping the last snapshot: ${found.error}`);
+			return;
+		}
+		const models = mergeManualModels(found.models, cp.manualModels ?? []);
+		if (JSON.stringify(models) === JSON.stringify(cp.models ?? [])) return;
+		// Fresh read-merge-write: an unrelated settings edit that landed while
+		// the probe was in flight survives, same as the connect route's commit.
+		const latest = readSettings() ?? record;
+		const latestCp = latest.customProvider;
+		if (!customProviderUsable(latestCp) || latestCp.baseUrl !== cp.baseUrl) return;
+		writeSettings({ ...latest, customProvider: { ...latestCp, models } });
+		syncCustomProvider();
+	} catch {
+		// Best effort by contract; the persisted snapshot stays authoritative.
+	}
 }
 
 /** Outcome of a model-discovery probe. `status` is the endpoint's HTTP status
@@ -175,7 +230,8 @@ function modelRows(body: unknown): unknown[] | null {
 }
 
 /** Does a /models row advertise image input? Scans the common modality/
- *  capability fields; absent or unrecognized → false (text-only). */
+ *  capability fields, including vLLM's capabilities OBJECT of booleans;
+ *  absent or unrecognized → false (text-only). */
 function detectImage(row: Record<string, unknown>): boolean {
 	const architecture = isRecord(row.architecture) ? row.architecture : undefined;
 	const candidates = [
@@ -188,19 +244,28 @@ function detectImage(row: Record<string, unknown>): boolean {
 	for (const c of candidates) {
 		if (Array.isArray(c) && c.some((v) => typeof v === "string" && /image|vision/i.test(v))) return true;
 	}
-	return false;
+	const capabilities = isRecord(row.capabilities) ? row.capabilities : undefined;
+	return capabilities?.image === true;
 }
 
 /** Does a /models row advertise reasoning? Metadata only — no name guessing,
  *  because a false positive sends reasoning_effort an endpoint will reject.
  *  Trusted signals: an explicit boolean (reasoning / supports_reasoning /
- *  thinking) or a reasoning token in the capability/parameter lists servers
- *  publish (vLLM + OpenRouter's supported_parameters, capabilities, tags).
- *  Absent or unrecognized → false (thinking stays "off"). */
+ *  thinking), a declared reasoning_efforts list, a capabilities object with
+ *  reasoning: true (vLLM), or a reasoning token in the capability/parameter
+ *  lists servers publish (vLLM + OpenRouter's supported_parameters,
+ *  capabilities, tags). Absent or unrecognized → false (thinking stays "off"). */
 function detectReasoning(row: Record<string, unknown>): boolean {
 	for (const key of ["reasoning", "supports_reasoning", "thinking"] as const) {
 		if (row[key] === true) return true;
 	}
+	// A declared effort vocabulary IS a reasoning declaration — the server
+	// lists the exact values it accepts (top level or inside a capabilities
+	// object, the way vLLM-style servers nest it).
+	const capabilities = isRecord(row.capabilities) ? row.capabilities : undefined;
+	if (Array.isArray(row.reasoning_efforts) && row.reasoning_efforts.length > 0) return true;
+	if (Array.isArray(capabilities?.reasoning_efforts) && capabilities!.reasoning_efforts.length > 0) return true;
+	if (capabilities?.reasoning === true) return true;
 	const architecture = isRecord(row.architecture) ? row.architecture : undefined;
 	const candidates = [row.supported_parameters, row.capabilities, row.tags, architecture?.output_modalities];
 	return candidates.some(
@@ -220,8 +285,10 @@ function firstPositive(row: Record<string, unknown>, keys: readonly string[]): n
 	return undefined;
 }
 
-// Field names seen in the wild for each limit (first present wins).
-const CONTEXT_KEYS = ["max_input_tokens", "context_length", "context_window", "max_context", "n_ctx", "max_seq_len", "max_position_embeddings"] as const;
+// Field names seen in the wild for each limit (first present wins). vLLM's
+// max_model_len is the whole window (input + output); the more specific keys
+// come first so a server publishing both keeps the specific one.
+const CONTEXT_KEYS = ["max_input_tokens", "context_length", "context_window", "max_context", "n_ctx", "max_seq_len", "max_position_embeddings", "max_model_len"] as const;
 const MAX_TOKEN_KEYS = ["max_output_tokens"] as const;
 // llama.cpp's llama-server nests the runtime context (per slot) under `meta`.
 // Its sibling `n_ctx_train` is the model's training maximum, not what the
@@ -244,6 +311,10 @@ function extractModels(body: unknown): CustomModel[] | null {
 			const model: CustomModel = { id: row.id };
 			if (detectImage(row)) model.image = true;
 			if (detectReasoning(row)) model.reasoning = true;
+			// The vocabulary sits top-level or inside a capabilities object.
+			const capabilities = isRecord(row.capabilities) ? row.capabilities : undefined;
+			const efforts = parseReasoningEfforts(row.reasoning_efforts ?? capabilities?.reasoning_efforts);
+			if (efforts) model.reasoningEfforts = efforts;
 			const context =
 				firstPositive(row, CONTEXT_KEYS) ??
 				(isRecord(row.meta) ? firstPositive(row.meta, META_CONTEXT_KEYS) : undefined);
