@@ -14,6 +14,19 @@ export function orderSubmissionInterceptors(a: SubmissionInterceptorRegistration
 	return (b.interceptor.priority ?? 0) - (a.interceptor.priority ?? 0) || (a.pluginId < b.pluginId ? -1 : a.pluginId > b.pluginId ? 1 : 0) || (a.interceptor.id < b.interceptor.id ? -1 : a.interceptor.id > b.interceptor.id ? 1 : 0);
 }
 const aborted = () => new DOMException("Submission preparation canceled", "AbortError");
+declare global {
+	interface Window {
+		__lhShim?: string;
+	}
+}
+function cryptoDiag(message: string): string {
+	if (!message.includes("randomUUID") && !message.includes("crypto")) return "";
+	const shim = typeof window !== "undefined" && "__lhShim" in window ? String(window.__lhShim) : "absent";
+	const secure = typeof window !== "undefined" ? String(window.isSecureContext) : "?";
+	const origin = typeof window !== "undefined" ? window.location.origin : "?";
+	const ua = typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "?";
+	return ` [diag: shim=${shim} secure=${secure} origin=${origin} ua=${ua}]`;
+}
 function abortable<T>(value: T | PromiseLike<T>, signal: AbortSignal): Promise<T> {
 	if (signal.aborted) return Promise.reject(aborted());
 	return new Promise((resolve, reject) => {
@@ -98,7 +111,8 @@ export class SubmissionAttempt {
 				open = false;
 				if (this.signal.aborted || !owner.isCurrent() || !this.current()) { this.cancel(); throw aborted(); }
 				owner.report(error); this.cancel();
-				throw new Error(`Could not prepare submission (${owner.pluginName}): ${error instanceof Error ? error.message : String(error)}. Your input has been kept.`);
+				const message = error instanceof Error ? error.message : String(error);
+				throw new Error(`Could not prepare submission (${owner.pluginName}): ${message}. Your input has been kept.${cryptoDiag(message)}`);
 			}
 		}
 		this.check(); return result;
@@ -108,7 +122,7 @@ export class SubmissionAttempt {
 		if (message.startsWith("Could not prepare submission (")) return error as Error;
 		if (this.lastOwner) {
 			this.lastOwner.report(error);
-			return new Error(`Could not prepare submission (${this.lastOwner.pluginName}): ${message}. Your input has been kept.`);
+			return new Error(`Could not prepare submission (${this.lastOwner.pluginName}): ${message}. Your input has been kept.${cryptoDiag(message)}`);
 		}
 		return new Error(`${message}${message.includes("Your input has been kept.") ? "" : ". Your input has been kept."}`);
 	}
