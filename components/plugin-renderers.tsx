@@ -59,11 +59,13 @@ export function nativeToolResultText(result: PluginToolRenderProps["result"]): s
 /** Rendered result body for the generic trace: the tool's own prose wins over
  *  its structured `details`, so tools that return both show the readable
  *  verification instead of a JSON dump. Only falls back to details when the
- *  result carries no text content at all. */
+ *  result carries no usable text — an empty content array joins to "" which
+ *  is truthy, so treat blank prose as absent. */
 export function toolFallbackPart(part: LhViewPart): ArtifactPartProps["part"] {
+	const prose = nativeToolResultText(part.result);
 	return {
 		...part, type: part.type, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "",
-		output: nativeToolResultText(part.result) ?? part.output ?? part.result?.details,
+		output: prose?.trim() ? prose : part.output ?? part.result?.details,
 	};
 }
 
