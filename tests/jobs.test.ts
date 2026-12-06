@@ -29,28 +29,43 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type AssistantMessage, type FauxResponseStep } from "@earendil-works/pi-ai";
-import {
+
+// ─── DATA-DIR ISOLATION (the jobs.test.ts hang fix, 2026-12-05) ─────────────
+// The recoverStaleJobs sweep scans EVERY chat/job in the data dir. When the
+// real data/ dir contains a job with delivery.status="pending" whose chat has
+// an unresolved question tool call (quiz/probe/ask_user_question/explain/
+// recall), the pump → waitForIdle loop polls forever: hasUnresolvedQuestion()
+// returns true, the loop never exits, and the test process hangs at teardown.
+// Fix: isolate to a fresh temp data dir BEFORE any storage module is imported,
+// matching the pattern established in tests/job-delivery-recovery.test.ts.
+const _isolationDir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-jobs-test-"));
+process.env.LH_DATA_DIR = path.join(_isolationDir, "data");
+process.env.LH_AUTH_FILE = path.join(_isolationDir, "auth.json");
+fs.mkdirSync(process.env.LH_DATA_DIR!, { recursive: true });
+fs.writeFileSync(process.env.LH_AUTH_FILE, "{}");
+
+import type { DemoResult, JobUsage, PdfResult, ResearchResult, SubagentArtifactData, SteerMessage, VisualResult } from "../src/core/contracts.ts";
+import type { TurnRunner } from "../src/server/jobs.ts";
+import type { PiEngine } from "../src/agent/models.ts";
+import type { SearchProvider } from "../src/core/search.ts";
+import type { LhMessage } from "../src/core/native-messages.ts";
+import type { SteerInput, TurnInput } from "../src/core/input-events.ts";
+
+const {
 	accumulateJobUsage,
 	buildAbortSteer,
 	buildSubagentSteer,
 	isSubagentFailure,
 	steerDelivered,
-	type DemoResult,
-	type JobUsage,
-	type PdfResult,
-	type ResearchResult,
-	type SubagentArtifactData,
-	type SteerMessage,
-	type VisualResult,
 	buildProbeHandoffSteer,
-} from "../src/core/contracts.ts";
-import { composeInstructions, createTeacherAgent } from "../src/agent/teacher-agent.ts";
-import { createTeacherTools } from "../src/agent/tools.ts";
-import { webTools } from "../src/agent/tools/web.ts";
-import { safeFetchOverride } from "../src/agent/tools/safe-fetch.ts";
-import { handleChatRequest } from "../src/server/chat-handler.ts";
-import { runningTurn } from "../src/server/turn-runs.ts";
-import {
+} = await import("../src/core/contracts.ts");
+const { composeInstructions, createTeacherAgent } = await import("../src/agent/teacher-agent.ts");
+const { createTeacherTools } = await import("../src/agent/tools.ts");
+const { webTools } = await import("../src/agent/tools/web.ts");
+const { safeFetchOverride } = await import("../src/agent/tools/safe-fetch.ts");
+const { handleChatRequest } = await import("../src/server/chat-handler.ts");
+const { runningTurn } = await import("../src/server/turn-runs.ts");
+const {
 	abortJob,
 	deliverJobResult,
 	noteSteersDurable,
@@ -59,26 +74,22 @@ import {
 	recoverStaleJobs,
 	registerLiveAgent,
 	setJobRespawn,
-	setTurnRunner as setRawTurnRunner,
-	type TurnRunner,
+	setTurnRunner: setRawTurnRunner,
 	settleSteers,
 	steerLiveChat,
 	unregisterLiveAgent,
-} from "../src/server/jobs.ts";
-import { isJobLive, registerJobAbort, unregisterJobAbort } from "../src/agent/subagents/aborts.ts";
-import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
-import { persistTurn } from "../src/server/turn-service.ts";
-import { chatStore } from "../src/store/chats.ts";
-import { jobStore } from "../src/store/jobs.ts";
-import { createJobRunner, pdfModelOverride, researchModelOverride } from "../src/agent/subagents/runner.ts";
-import { providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
-import type { PiEngine } from "../src/agent/models.ts";
-import type { SearchProvider } from "../src/core/search.ts";
-import { PATHS } from "../config.ts";
-import { projectView as projectNative } from "../src/core/view.ts";
-import { subscribe } from "../src/core/events.ts";
-import type { LhMessage } from "../src/core/native-messages.ts";
-import type { SteerInput, TurnInput } from "../src/core/input-events.ts";
+} = await import("../src/server/jobs.ts");
+const { isJobLive, registerJobAbort, unregisterJobAbort } = await import("../src/agent/subagents/aborts.ts");
+const { beginTurn, endTurn, isTurnRunning } = await import("../src/server/turn-liveness.ts");
+const { persistTurn } = await import("../src/server/turn-service.ts");
+const { chatStore } = await import("../src/store/chats.ts");
+const { jobStore } = await import("../src/store/jobs.ts");
+const { createJobRunner, pdfModelOverride, researchModelOverride } = await import("../src/agent/subagents/runner.ts");
+import type { ModelSlotName } from "../src/core/settings.ts";
+const { providerKeyMissing } = await import("../src/core/settings.ts");
+const { PATHS } = await import("../config.ts");
+const { projectView: projectNative } = await import("../src/core/view.ts");
+const { subscribe } = await import("../src/core/events.ts");
 
 const JOBS_DIR = path.join(PATHS.data, "jobs");
 
